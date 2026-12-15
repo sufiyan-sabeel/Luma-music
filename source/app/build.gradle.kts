@@ -292,12 +292,41 @@ val fetchBungee by tasks.registering {
     val target = rootProject.file("native-dsp/bungee")
     val marker = target.resolve("bungee/Bungee.h")
     val tag = bungeeTag
+
+    // The pffft source Bungee pins lives on bitbucket.org, which no longer
+    // serves anonymous git, and no reachable copy of that exact commit exists.
+    // This mirror keeps Pommier's original layout — pffft.c, pffft.h and
+    // fftpack.c at the root, which is where Bungee's CMakeLists looks for them
+    // — and is pinned here so a build does not follow someone else's branch.
+    val pffftCommit = "024b644583a838be298d609704ea2fabaa6f87dd"
     val tries = 3
     val retryMs = 5_000L
     outputs.dir(target)
 
     doLast {
         if (marker.exists()) return@doLast
+
+        // Bungee's pffft submodule points at bitbucket.org, which stopped
+        // serving anonymous git: the clone stops to ask for a username and the
+        // build dies in fetchBungee. The other two submodules come from GitHub
+        // and GitLab and are fine, so pffft alone is skipped in the recursive
+        // clone and taken from a maintained mirror instead. Only pffft.c and
+        // fftpack.c are compiled from it, and those have not changed upstream
+        // in years, but this is a mirror rather than the commit Bungee pins —
+        // the pinned one exists nowhere reachable any more.
+        val script = """
+            set -e
+            git -c "submodule.submodules/pffft.update=none" clone \
+                --depth 1 --branch "$tag" \
+                --recurse-submodules --shallow-submodules \
+                "https://github.com/bungee-audio-stretch/bungee.git" "$target"
+            rm -rf "$target/submodules/pffft"
+            mkdir -p "$target/submodules/pffft"
+            git -C "$target/submodules/pffft" init -q
+            git -C "$target/submodules/pffft" remote add origin https://github.com/cpuimage/pffft.git
+            git -C "$target/submodules/pffft" fetch -q --depth 1 origin $pffftCommit
+            git -C "$target/submodules/pffft" checkout -q FETCH_HEAD
+        """.trimIndent()
 
         // git's own words kept and put in the failure. Inherited, they went to
         // a daemon's output that CI never shows, and a release failed on
@@ -308,14 +337,8 @@ val fetchBungee by tasks.registering {
         repeat(tries) { attempt ->
             target.deleteRecursively()
             target.parentFile.mkdirs()
-            val process = ProcessBuilder(
-                "git", "clone",
-                "--depth", "1",
-                "--branch", tag,
-                "--recurse-submodules", "--shallow-submodules",
-                "https://github.com/bungee-audio-stretch/bungee.git",
-                target.absolutePath,
-            ).redirectErrorStream(true).start()
+            val process = ProcessBuilder("bash", "-c", script)
+                .redirectErrorStream(true).start()
             output = process.inputStream.bufferedReader().readText()
             if (process.waitFor() == 0 && marker.exists()) return@doLast
             logger.warn("Bungee clone attempt ${attempt + 1} of $tries failed:\n$output")
