@@ -1,0 +1,99 @@
+name: Debug Release
+
+# Builds installable APKs signed with the debug key and attaches them to the
+# v<version> release.
+#
+# Debug-signed on purpose: no keystore is configured in this repository. These
+# builds run and can be tested, but Android will never let a properly signed
+# release update them, because the signing keys differ. The release is marked
+# as a prerelease so the in-app updater does not offer it to anyone.
+on:
+  workflow_dispatch:
+  push:
+    branches: [release/debug]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: debug-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build debug APKs and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up JDK and Android toolchain
+        uses: ./.github/actions/setup
+
+      - name: Set up Gradle (with caching)
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Resolve version
+        id: version
+        run: |
+          version_name="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' source/app/build.gradle.kts | head -n 1)"
+          version_code="$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' source/app/build.gradle.kts | head -n 1)"
+          echo "version=${version_name}" >> "$GITHUB_OUTPUT"
+          echo "code=${version_code}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version_name}" >> "$GITHUB_OUTPUT"
+          echo "Building v${version_name} (versionCode ${version_code})"
+
+      - name: Build debug APKs
+        run: ./gradlew :app:assembleDebug -Pluma.allAbis=true --stacktrace
+        working-directory: source
+
+      - name: Stage assets
+        run: |
+          set -e
+          v="${{ steps.version.outputs.version }}"
+          out="source/app/build/outputs/apk/debug"
+          ls -l "$out"
+          cp "$out/app-arm64-v8a-debug.apk"  "Luma-v${v}-arm64-debug.apk"
+          cp "$out/app-armeabi-v7a-debug.apk" "Luma-v${v}-armv7-debug.apk"
+          cp "$out/app-universal-debug.apk"   "Luma-v${v}-universal-debug.apk"
+          sha256sum Luma-v*-debug.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Verify package identity
+        run: |
+          set -e
+          for apk in Luma-v*-debug.apk; do
+            echo "--- ${apk}"
+            "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" | head -2
+          done
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          v="${{ steps.version.outputs.version }}"
+          tag="${{ steps.version.outputs.tag }}"
+          cat > notes.md <<NOTES
+          # Luma Music v${v} — debug build
+
+          **These APKs are signed with the Android debug key, not a release key.**
+          They install and run, but a later properly signed release cannot update
+          them: Android refuses an APK whose signing key differs from the
+          installed one. Uninstall before switching to a signed build.
+
+          - Android 8.0 (API 26) or newer.
+          - ARM64, ARMv7 and universal APKs attached.
+          - SHA256SUMS.txt is attached; verify the download before installing.
+
+          Marked as a prerelease so the in-app updater does not offer it.
+          NOTES
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            gh release upload "${tag}" --clobber Luma-v*-debug.apk SHA256SUMS.txt
+            gh release edit "${tag}" --notes-file notes.md
+          else
+            gh release create "${tag}" --title "Luma Music v${v} (debug build)" \
+              --notes-file notes.md --prerelease \
+              Luma-v*-debug.apk SHA256SUMS.txt
+          fi
